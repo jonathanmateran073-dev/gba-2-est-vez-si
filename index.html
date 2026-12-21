@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Emulador GBA</title>
+<style>
+html,body{margin:0;min-height:100%;background:#1d1b3a;color:#eeecff;font:16px system-ui,sans-serif}
+body{display:flex;flex-direction:column;align-items:center;gap:12px;padding:12px;padding-top:max(12px,env(safe-area-inset-top));padding-bottom:max(12px,env(safe-area-inset-bottom))}
+canvas{width:min(100%,720px);aspect-ratio:3/2;image-rendering:pixelated;background:#000}
+label{font-weight:700;background:#f2b134;color:#1d1b3a;border-radius:8px;padding:10px 16px;cursor:pointer}
+input{position:absolute;opacity:0;width:1px;height:1px}
+label:focus-within{outline:3px solid #fff}
+#msg{margin:0;color:#f2b134;min-height:1.3em;text-align:center}
+#ctl{display:flex;justify-content:space-between;align-items:center;width:min(100%,720px);user-select:none;-webkit-user-select:none}
+#dp{display:grid;grid-template:repeat(3,52px)/repeat(3,52px);gap:4px}
+#mid{display:grid;grid-template-columns:repeat(2,auto);gap:8px}
+#ab{display:flex;gap:10px}
+.k{min-width:52px;height:52px;border-radius:26px;background:#2d2a6b;color:#eeecff;border:2px solid #5450b8;font:700 14px system-ui;touch-action:none;padding:0 10px}
+.k:active{background:#5450b8}
+</style></head><body>
+<label>Elegir juego (.gba)<input type="file" id="f" accept=".gba"></label>
+<p id="msg">Elige un archivo .gba para empezar.</p>
+<canvas id="cv" width="240" height="160"></canvas>
+<div id="ctl"><div id="dp"></div><div id="mid"></div><div id="ab"></div></div>
+<script>
+const cv=c=>0xFF000000|(c>>10&31)<<19|(c>>5&31)<<11|(c&31)<<3;
+const bi=m=>m===31?0:m&15;
+const SW=[[8,16,32,64],[16,32,32,64],[8,8,16,32]],SH=[[8,16,32,64],[8,8,16,32],[16,32,32,64]];
+const DV=[1,64,256,1024],TR=[0x64,0x6C,0x74,0x7C],TE=[0x31,0x34,0x39,0x3C],FR=[0x32,0x36,0x3A,0x3E],DU=[.125,.25,.5,.75],WV=[0,1,.5,.25],PV=[.25,.5,1,1];
+class Ring{constructor(){this.l=new Float32Array(65536);this.r=new Float32Array(65536);this.w=0;this.p=0;this.o=0;this.q=0}
+ push(a){const n=a.length>>1;for(let i=0;i<n;i++){const k=(this.w+i)&65535;this.l[k]=a[i];this.r[k]=a[n+i]}this.w+=n}
+ pull(L,R,st){for(let i=0;i<L.length;i++){
+  if(this.w-this.p<4){this.o*=.995;this.q*=.995;L[i]=this.o;R[i]=this.q;continue}
+  const k=Math.floor(this.p),f=this.p-k,a=k&65535,b=(k+1)&65535;
+  L[i]=this.o=this.l[a]+(this.l[b]-this.l[a])*f;R[i]=this.q=this.r[a]+(this.r[b]-this.r[a])*f;this.p+=st}
+  if(this.w-this.p>32768)this.p=this.w-4096}}
+class GBA{
+constructor(rom,fb){
+ this.rom=new Uint8Array(0x2000000);this.rom.set(rom.subarray(0,0x2000000));this.fb=fb;
+ this.ew=new Uint8Array(0x40000);this.iwm=new Uint8Array(0x8000);
+ this.pal=new Uint8Array(0x400);this.vram=new Uint8Array(0x18000);this.oam=new Uint8Array(0x400);
+ this.p16=new Uint16Array(this.pal.buffer);this.v16=new Uint16Array(this.vram.buffer);this.o16=new Uint16Array(this.oam.buffer);
+ this.io=new Uint16Array(0x200);this.io[0x98]=0x3FF;
+ this.bios=new Uint8Array(0x4000);const b=new Uint32Array(this.bios.buffer);
+ b[6]=0xEA000042;b[0x4A]=0xE92D500F;b[0x4B]=0xE3A00301;b[0x4C]=0xE28FE000;b[0x4D]=0xE510F004;b[0x4E]=0xE8BD500F;b[0x4F]=0xE25EF004;
+ this.r=new Int32Array(16);this.sp=new Int32Array(16);this.lr=new Int32Array(16);this.spsr=new Int32Array(16);
+ this.N=this.Z=this.C=this.V=this.I=this.T=0;this.sc=0;this.mode=0x1F;
+ this.r[13]=0x03007F00;this.sp[2]=0x03007FA0;this.sp[3]=0x03007FE0;this.r[15]=0x08000000;
+ this.tc=new Uint32Array(4);this.tr=new Uint16Array(4);this.tf=new Float64Array(4);
+ this.ds=new Int32Array(4);this.dd=new Int32Array(4);
+ this.lc=0;this.hb=0;this.halted=0;this.wt=0;this.frame=0;
+ const tx=new TextDecoder('latin1').decode(rom.subarray(0,Math.min(rom.length,0x2000000)));
+ this.st=/EEPROM_V/.test(tx)?'e':/FLASH1M_V/.test(tx)?'F':/FLASH(512)?_V/.test(tx)?'f':'s';
+ this.key='gba:'+tx.substr(0xA0,16);this.dirty=0;
+ this.sram=new Uint8Array(this.st==='F'?0x20000:this.st==='e'?0x2000:0x10000).fill(255);
+ this.fl={st:0,id:0,er:0,m:0,bank:0};this.eb=[];this.eo=[];
+ try{const sv=localStorage.getItem(this.key);if(sv){const b=atob(sv);for(let i=0;i<b.length&&i<this.sram.length;i++)this.sram[i]=b.charCodeAt(i)}}catch(e){}
+ this.ac=0;this.cc=0;this.aL=new Float32Array(4096);this.aR=new Float32Array(4096);this.an=0;this.ml=0;this.mr=0;this.mc=0;
+ this.ff=[[],[]];this.fs=[0,0];this.lfsr=0x7FFF;
+ this.lut=new Uint32Array(32768);
+ for(let c=0;c<32768;c++){const r=c&31,g=c>>5&31,b=c>>10;this.lut[c]=(0xFF000000|(b<<3|b>>2)<<16|(g<<3|g>>2)<<8|(r<<3|r>>2))>>>0}
+ this.lyr=[0,1,2,3].map(()=>new Uint16Array(240));this.ob=new Uint16Array(240);this.opr=new Uint8Array(240);
+ this.osm=new Uint8Array(240);this.owin=new Uint8Array(240);this.wm=new Uint8Array(240);
+ this.ord=new Uint8Array(4);this.pr=new Uint8Array(4);this.rx=[0,0];this.ry=[0,0];
+ this.n=0;this.c1=0;this.c2=0;this.l1=0;this.l2=0;
+ this.io[0x10]=this.io[0x13]=this.io[0x18]=this.io[0x1B]=0x100;
+ this.ch=[0,1,2,3].map(()=>({on:0,ph:0,vol:0,ed:0,es:0,ec:0,len:0,fq:0,sc:0}));
+}
+/* ---------- memoria ---------- */
+r8(a){switch(a>>>24){
+ case 0:return a<0x4000?this.bios[a]:0;
+ case 2:return this.ew[a&0x3FFFF];
+ case 3:return this.iwm[a&0x7FFF];
+ case 4:{const h=this.rio(a&0x3FE);return a&1?h>>8:h&255}
+ case 5:return this.pal[a&0x3FF];
+ case 6:{a&=0x1FFFF;if(a>=0x18000)a-=0x8000;return this.vram[a]}
+ case 7:return this.oam[a&0x3FF];
+ case 8:case 9:case 10:case 11:case 12:case 13:return this.rom[a&0x1FFFFFF];
+ case 14:case 15:return this.sr8(a);
+ default:return 0}}
+r16(a){a&=~1;switch(a>>>24){
+ case 2:{a&=0x3FFFF;return this.ew[a]|this.ew[a+1]<<8}
+ case 3:{a&=0x7FFF;return this.iwm[a]|this.iwm[a+1]<<8}
+ case 4:return this.rio(a&0x3FE);
+ case 5:return this.p16[(a&0x3FF)>>1];
+ case 6:{a&=0x1FFFF;if(a>=0x18000)a-=0x8000;return this.v16[a>>1]}
+ case 7:return this.o16[(a&0x3FF)>>1];
+ case 8:case 9:case 10:case 11:case 12:{a&=0x1FFFFFF;return this.rom[a]|this.rom[a+1]<<8}
+ case 13:if(this.st==='e')return this.er16();a&=0x1FFFFFF;return this.rom[a]|this.rom[a+1]<<8;
+ default:return this.r8(a)|this.r8(a+1)<<8}}
+r32(a){a&=~3;switch(a>>>24){
+ case 2:{a&=0x3FFFF;const m=this.ew;return m[a]|m[a+1]<<8|m[a+2]<<16|m[a+3]<<24}
+ case 3:{a&=0x7FFF;const m=this.iwm;return m[a]|m[a+1]<<8|m[a+2]<<16|m[a+3]<<24}
+ case 8:case 9:case 10:case 11:case 12:case 13:{a&=0x1FFFFFF;const m=this.rom;return m[a]|m[a+1]<<8|m[a+2]<<16|m[a+3]<<24}
+ default:return this.r16(a)|this.r16(a+2)<<16}}
+w8(a,v){v&=255;switch(a>>>24){
+ case 2:this.ew[a&0x3FFFF]=v;break;
+ case 3:this.iwm[a&0x7FFF]=v;break;
+ case 4:{const o=a&0x3FF;if(o===0x301){this.halted=1;break}const h=this.rio(o&0x3FE);this.wio(o&0x3FE,o&1?(h&255)|v<<8:(h&0xFF00)|v);break}
+ case 5:{a&=0x3FF;this.pal[a&~1]=v;this.pal[a|1]=v;break}
+ case 6:{a&=0x1FFFF;if(a>=0x18000)a-=0x8000;if(a<0x10000){this.vram[a&~1]=v;this.vram[a|1]=v}break}
+ case 14:case 15:this.sw8(a,v)}}
+w16(a,v){a&=~1;switch(a>>>24){
+ case 2:{a&=0x3FFFF;this.ew[a]=v;this.ew[a+1]=v>>8;break}
+ case 3:{a&=0x7FFF;this.iwm[a]=v;this.iwm[a+1]=v>>8;break}
+ case 4:this.wio(a&0x3FE,v&0xFFFF);break;
+ case 5:this.p16[(a&0x3FF)>>1]=v;break;
+ case 6:{a&=0x1FFFF;if(a>=0x18000)a-=0x8000;this.v16[a>>1]=v;break}
+ case 7:this.o16[(a&0x3FF)>>1]=v;break;
+ case 13:if(this.st==='e')this.ew16(v);break;
+ case 14:case 15:this.sw8(a,v&255)}}
+w32(a,v){a&=~3;switch(a>>>24){
+ case 2:{a&=0x3FFFF;const m=this.ew;m[a]=v;m[a+1]=v>>8;m[a+2]=v>>16;m[a+3]=v>>24;return}
+ case 3:{a&=0x7FFF;const m=this.iwm;m[a]=v;m[a+1]=v>>8;m[a+2]=v>>16;m[a+3]=v>>24;return}}
+ this.w16(a,v);this.w16(a+2,v>>>16)}
+/* ---------- registros de E/S ---------- */
+rio(a){if(a>=0x100&&a<0x110&&!(a&2))return this.tc[(a-0x100)>>2]&0xFFFF;return this.io[a>>1]}
+wio(a,v){const io=this.io,i=a>>1;
+ if(a===0x202){io[0x101]&=~v;return}
+ if(a===4){io[2]=(v&0xFFF8)|(io[2]&7);return}
+ if(a===6||a===0x130)return;
+ if(a>=0xA0&&a<0xA8){const f=this.ff[a>>2&1];f.push(v<<24>>24,v<<16>>24);return}
+ if(a===0x82){if(v&0x800)this.ff[0].length=0;if(v&0x8000)this.ff[1].length=0;io[i]=v&0x770F;return}
+ if(a>=0x100&&a<0x110){const n=(a-0x100)>>2;if(!(a&2)){this.tr[n]=v;return}if(!(io[i]&0x80)&&v&0x80){this.tc[n]=this.tr[n];this.tf[n]=0}}
+ else if(a>=0xBA&&a<=0xDE&&(a-0xBA)%12===0){const n=(a-0xBA)/12,b=0x58+n*6;
+  if(!(io[i]&0x8000)&&v&0x8000){this.ds[n]=io[b]|io[b+1]<<16;this.dd[n]=io[b+2]|io[b+3]<<16;io[i]=v;if(!(v>>12&3))this.dma(n);return}}
+ io[i]=v;if(v&0x8000){const k=TR.indexOf(a);if(k>=0)this.trig(k)}if(a>=0x28&&a<0x30||a>=0x38&&a<0x40)this.refl()}
+dma(n){const io=this.io,b=0x58+n*6,c=io[b+5],w=c>>10&1,st=w?4:2,si=[st,-st,0,st][c>>7&3],di=[st,-st,0,st][c>>5&3];
+ let cnt=n===3?(io[b+4]||0x10000):((io[b+4]&0x3FFF)||0x4000),s=this.ds[n],d=this.dd[n];
+ while(cnt--){if(w)this.w32(d,this.r32(s));else this.w16(d,this.r16(s));s+=si;d+=di}
+ this.ds[n]=s;this.dd[n]=(c>>5&3)===3?(io[b+2]|io[b+3]<<16):d;
+ if(c>>14&1)io[0x101]|=1<<(8+n);
+ if(!(c>>9&1)||!(c>>12&3))io[b+5]=c&0x7FFF}
+dmaT(t){for(let n=0;n<4;n++){const c=this.io[0x58+n*6+5];if(c&0x8000&&(c>>12&3)===t)this.dma(n)}}
+tick(n){if(++this.tc[n]>0xFFFF){this.tc[n]=this.tr[n];const io=this.io;for(let k=0;k<2;k++)if((io[0x41]>>(10+4*k)&1)===n)this.fifo(k);if(io[(0x102+4*n)>>1]&0x40)io[0x101]|=1<<(3+n);
+ if(n<3&&(io[(0x106+4*n)>>1]&0x84)===0x84)this.tick(n+1)}}
+adv(c){const io=this.io;this.ac+=c;while(this.ac>=64){this.ac-=64;this.mix()}
+ for(let n=0;n<4;n++){const cr=io[(0x102+4*n)>>1];if((cr&0x84)===0x80){this.tf[n]+=c;const dv=DV[cr&3];while(this.tf[n]>=dv){this.tf[n]-=dv;this.tick(n)}}}
+ this.lc+=c;
+ if(this.lc>=960&&!this.hb){this.hb=1;io[2]|=2;if(io[2]&16)io[0x101]|=2;if(io[3]<160){this.render(io[3]);this.dmaT(2)}}
+ if(this.lc>=1232){this.lc-=1232;this.hb=0;io[2]&=~2;const v=io[3]+1;io[3]=v;
+  if(v===160){io[2]|=1;if(io[2]&8)io[0x101]|=1;this.dmaT(1);this.frame=1}
+  if(v===228){io[3]=0;io[2]&=~1;this.refl()}
+  if(io[3]===io[2]>>8){io[2]|=4;if(io[2]&32)io[0x101]|=4}else io[2]&=~4}}
+/* ---------- CPU ---------- */
+cond(c){switch(c){case 0:return this.Z;case 1:return!this.Z;case 2:return this.C;case 3:return!this.C;case 4:return this.N;case 5:return!this.N;case 6:return this.V;case 7:return!this.V;
+ case 8:return this.C&&!this.Z;case 9:return!this.C||this.Z;case 10:return this.N===this.V;case 11:return this.N!==this.V;case 12:return!this.Z&&this.N===this.V;case 13:return this.Z||this.N!==this.V;default:return true}}
+getC(){return this.N<<31|this.Z<<30|this.C<<29|this.V<<28|this.I<<7|this.T<<5|this.mode}
+setC(v){this.N=v>>>31;this.Z=v>>>30&1;this.C=v>>>29&1;this.V=v>>>28&1;this.I=v>>>7&1;this.T=v>>>5&1;this.sm(v&31)}
+sm(m){const o=bi(this.mode),n=bi(m);if(o!==n){this.sp[o]=this.r[13];this.lr[o]=this.r[14];this.r[13]=this.sp[n];this.r[14]=this.lr[n]}this.mode=m}
+g(n){return n===15?this.r[15]+(this.T?2:4):this.r[n]}
+addc(a,b,c,S){const t=(a>>>0)+(b>>>0)+c,r=t|0;if(S){this.C=t>4294967295?1:0;this.V=((a^r)&(b^r))>>>31;this.N=r>>>31;this.Z=r===0?1:0}return r}
+sh(t,v,n,im){const c=this.C;
+ if(t===0){if(n===0){this.sc=c;return v}if(n<32){this.sc=v>>>(32-n)&1;return v<<n}this.sc=n===32?v&1:0;return 0}
+ if(t===1){if(n===0){if(im){this.sc=v>>>31;return 0}this.sc=c;return v}if(n<32){this.sc=v>>>(n-1)&1;return v>>>n}this.sc=n===32?v>>>31:0;return 0}
+ if(t===2){if(n===0){if(!im){this.sc=c;return v}n=32}if(n>=32){this.sc=v>>>31;return v>>31}this.sc=v>>>(n-1)&1;return v>>n}
+ if(n===0){if(im){this.sc=v&1;return(c<<31)|(v>>>1)}this.sc=c;return v}
+ n&=31;if(!n){this.sc=v>>>31;return v}this.sc=v>>>(n-1)&1;return(v>>>n)|(v<<(32-n))}
+irq(){this.spsr[2]=this.getC();this.sm(0x12);this.r[14]=this.r[15]+4;this.I=1;this.T=0;this.r[15]=0x18}
+step(){const io=this.io;
+ if(io[0x100]&io[0x101]){this.halted=0;if(io[0x104]&1&&!this.I){this.irq();this.adv(3);return}}
+ if(this.wt&&this.mode!==0x12){const f=this.r16(0x03007FF8)&this.wt;if(f){this.w16(0x03007FF8,this.r16(0x03007FF8)&~f);this.wt=0;this.halted=0}else this.halted=1}
+ if(this.halted){this.adv(1232-this.lc);return}
+ if(this.T)this.stepT();else this.stepA();
+ if((this.cc+=3)>=24){const c=this.cc;this.cc=0;this.adv(c)}}
+stepA(){const r=this.r,pc=r[15],m=pc>>>24;let op;
+ if(m>=8&&m<14){const q=pc&0x1FFFFFF,R=this.rom;op=R[q]|R[q+1]<<8|R[q+2]<<16|R[q+3]<<24}else op=this.r32(pc);
+ r[15]=pc+4;const c=op>>>28;if(c!==14&&!this.cond(c))return;
+ switch(op>>>25&7){
+ case 0:case 1:{
+  if(!(op&0x02000000)){
+   if((op&0x0FFFFFF0)===0x012FFF10){const v=this.g(op&15);this.T=v&1;r[15]=v&(v&1?~1:~3);return}
+   if((op&0x0FC000F0)===0x90){const rd=op>>>16&15,rn=op>>>12&15,rs=op>>>8&15,rm=op&15;let v=Math.imul(this.g(rm),this.g(rs));if(op&0x200000)v+=this.g(rn);r[rd]=v;if(op&0x100000){this.N=r[rd]>>>31;this.Z=r[rd]===0?1:0}return}
+   if((op&0x0F8000F0)===0x800090){const hi=op>>>16&15,lo=op>>>12&15,rs=op>>>8&15,rm=op&15,sg=op&0x400000;
+    let a=BigInt(sg?r[rm]:r[rm]>>>0)*BigInt(sg?r[rs]:r[rs]>>>0);
+    if(op&0x200000)a+=(BigInt(r[hi]>>>0)<<32n)|BigInt(r[lo]>>>0);
+    a=BigInt.asUintN(64,a);r[lo]=Number(a&0xFFFFFFFFn);r[hi]=Number(a>>32n);
+    if(op&0x100000){this.N=r[hi]>>>31;this.Z=(r[hi]|r[lo])===0?1:0}return}
+   if((op&0x90)===0x90&&op&0x60){const P=op>>>24&1,U=op>>>23&1,W=op>>>21&1,L=op>>>20&1,s=op>>>5&3,rn=op>>>16&15,rd=op>>>12&15;
+    const off=op&0x400000?(op>>>4&0xF0)|(op&15):this.g(op&15),base=this.g(rn),nb=U?base+off:base-off,ad=P?nb:base;
+    if(L){const v=s===1?this.r16(ad):s===2?this.r8(ad)<<24>>24:(ad&1?this.r8(ad)<<24>>24:this.r16(ad)<<16>>16);
+     if(!P||W)r[rn]=nb;if(rd===15)r[15]=v&~3;else r[rd]=v}
+    else{this.w16(ad,this.g(rd));if(!P||W)r[rn]=nb}return}}
+  const opc=op>>>21&15,S=op>>>20&1;
+  if(!S&&opc>=8&&opc<=11){
+   if(!(opc&1)){r[op>>>12&15]=op&0x400000?this.spsr[bi(this.mode)]:this.getC();return}
+   let v;if(op&0x02000000){const n=op>>>7&30,x=op&255;v=n?(x>>>n)|(x<<(32-n)):x}else v=this.g(op&15);
+   let mk=0;if(op&0x80000)mk|=0xF0000000;if(op&0x10000&&this.mode!==0x10)mk|=0xFF;
+   if(op&0x400000){const i=bi(this.mode);this.spsr[i]=(this.spsr[i]&~mk)|(v&mk)}else this.setC((this.getC()&~mk)|(v&mk));return}
+  const rn=op>>>16&15,rd=op>>>12&15;let a=this.g(rn),b;
+  if(op&0x02000000){const n=op>>>7&30;b=op&255;if(n){b=(b>>>n)|(b<<(32-n));this.sc=b>>>31}else this.sc=this.C}
+  else{const rm=op&15;let v=this.g(rm);
+   if(op&16){if(rm===15)v+=4;if(rn===15)a+=4;b=this.sh(op>>>5&3,v,r[op>>>8&15]&255,0)}else b=this.sh(op>>>5&3,v,op>>>7&31,1)}
+  let res=0,lg=0;
+  switch(opc){
+   case 0:case 8:res=a&b;lg=1;break;case 1:case 9:res=a^b;lg=1;break;
+   case 12:res=a|b;lg=1;break;case 13:res=b;lg=1;break;case 14:res=a&~b;lg=1;break;case 15:res=~b;lg=1;break;
+   case 2:case 10:res=this.addc(a,~b,1,S);break;case 3:res=this.addc(b,~a,1,S);break;
+   case 4:case 11:res=this.addc(a,b,0,S);break;case 5:res=this.addc(a,b,this.C,S);break;
+   case 6:res=this.addc(a,~b,this.C,S);break;case 7:res=this.addc(b,~a,this.C,S)}
+  const wr=opc<8||opc>11;
+  if(S&&rd===15&&wr)this.setC(this.spsr[bi(this.mode)]);
+  else if(S&&lg){this.N=res>>>31;this.Z=res===0?1:0;this.C=this.sc}
+  if(wr){if(rd===15)r[15]=res&(this.T?~1:~3);else r[rd]=res}
+  return}
+ case 2:case 3:{const rn=op>>>16&15,rd=op>>>12&15,P=op>>>24&1,U=op>>>23&1,B=op>>>22&1,W=op>>>21&1,L=op>>>20&1;
+  const off=op&0x02000000?this.sh(op>>>5&3,this.g(op&15),op>>>7&31,1):op&0xFFF;
+  const base=this.g(rn),nb=U?base+off:base-off,ad=P?nb:base;
+  if(L){let v;if(B)v=this.r8(ad);else{v=this.r32(ad);const s=(ad&3)*8;if(s)v=(v>>>s)|(v<<(32-s))}
+   if(!P||W)r[rn]=nb;if(rd===15)r[15]=v&~3;else r[rd]=v}
+  else{const v=rd===15?r[15]+8:r[rd];if(B)this.w8(ad,v);else this.w32(ad,v);if(!P||W)r[rn]=nb}
+  return}
+ case 4:{const rn=op>>>16&15,L=op>>>20&1,list=op&0xFFFF,U=op>>>23&1,P=op>>>24&1,W=op>>>21&1;let n=0;
+  for(let i=0;i<16;i++)n+=list>>i&1;if(!n)return;
+  const base=r[rn];let a=U?(P?base+4:base):base-4*n+(P?0:4);const wb=U?base+4*n:base-4*n;
+  if(L){if(W)r[rn]=wb;for(let i=0;i<16;i++)if(list>>i&1){r[i]=this.r32(a);a+=4}
+   if(list&0x8000){if(op&0x400000)this.setC(this.spsr[bi(this.mode)]);r[15]&=this.T?~1:~3}}
+  else{for(let i=0;i<16;i++)if(list>>i&1){this.w32(a,i===15?r[15]+8:r[i]);a+=4}if(W)r[rn]=wb}
+  return}
+ case 5:{const off=(op<<8>>8)*4;if(op&0x1000000)r[14]=r[15];r[15]=r[15]+4+off;return}
+ case 7:if(op&0x1000000)this.swi(op>>>16&255)}}
+stepT(){const r=this.r,pc=r[15],m=pc>>>24,R=this.rom;
+ const op=m>=8&&m<14?R[pc&0x1FFFFFF]|R[(pc&0x1FFFFFF)+1]<<8:this.r16(pc);r[15]=pc+2;
+ switch(op>>>13){
+ case 0:{const rd=op&7,rs=op>>>3&7,t=op>>>11&3;
+  if(t===3){const v=op&0x400?op>>>6&7:r[op>>>6&7];r[rd]=op&0x200?this.addc(r[rs],~v,1,1):this.addc(r[rs],v,0,1)}
+  else{const v=this.sh(t,r[rs],op>>>6&31,1);r[rd]=v;this.N=v>>>31;this.Z=v===0?1:0;this.C=this.sc}return}
+ case 1:{const rd=op>>>8&7,i=op&255,t=op>>>11&3;
+  if(t===0){r[rd]=i;this.N=0;this.Z=i===0?1:0}else if(t===1)this.addc(r[rd],~i,1,1);
+  else r[rd]=t===2?this.addc(r[rd],i,0,1):this.addc(r[rd],~i,1,1);return}
+ case 2:{const k=op>>>10;
+  if(k===16){const rd=op&7,o=op>>>6&15,a=r[rd],b=r[op>>>3&7];let v,w=1;
+   switch(o){case 0:v=a&b;break;case 1:v=a^b;break;
+    case 2:case 3:case 4:case 7:v=this.sh(o===2?0:o===3?1:o===4?2:3,a,b&255,0);this.C=this.sc;break;
+    case 5:v=this.addc(a,b,this.C,1);break;case 6:v=this.addc(a,~b,this.C,1);break;
+    case 8:v=a&b;w=0;break;case 9:v=this.addc(0,~b,1,1);break;
+    case 10:v=this.addc(a,~b,1,1);w=0;break;case 11:v=this.addc(a,b,0,1);w=0;break;
+    case 12:v=a|b;break;case 13:v=Math.imul(a,b);break;case 14:v=a&~b;break;default:v=~b}
+   if(!(o===5||o===6||o===9||o===10||o===11)){this.N=v>>>31;this.Z=v===0?1:0}
+   if(w)r[rd]=v;return}
+  if(k===17){const rd=(op&7)|(op>>>4&8),rs=op>>>3&15,v=rs===15?r[15]+2:r[rs],t=op>>>8&3,d=rd===15?r[15]+2:r[rd];
+   if(t===3){this.T=v&1;r[15]=v&(v&1?~1:~3)}
+   else if(t===1)this.addc(d,~v,1,1);
+   else{const x=t===0?d+v:v;if(rd===15)r[15]=x&~1;else r[rd]=x}
+   return}
+  if(k<20){r[op>>>8&7]=this.r32(((r[15]+2)&~3)+(op&255)*4);return}
+  const rd=op&7,ad=r[op>>>3&7]+r[op>>>6&7];
+  switch(op>>>9&7){
+   case 0:this.w32(ad,r[rd]);break;case 1:this.w16(ad,r[rd]);break;case 2:this.w8(ad,r[rd]);break;
+   case 3:r[rd]=this.r8(ad)<<24>>24;break;
+   case 4:{const v=this.r32(ad),s=(ad&3)*8;r[rd]=s?(v>>>s)|(v<<(32-s)):v;break}
+   case 5:r[rd]=this.r16(ad);break;case 6:r[rd]=this.r8(ad);break;
+   default:r[rd]=ad&1?this.r8(ad)<<24>>24:this.r16(ad)<<16>>16}
+  return}
+ case 3:{const rd=op&7,o=op>>>6&31,b=r[op>>>3&7];
+  if(op&0x1000){const ad=b+o;if(op&0x800)r[rd]=this.r8(ad);else this.w8(ad,r[rd])}
+  else{const ad=b+o*4;if(op&0x800){const v=this.r32(ad),s=(ad&3)*8;r[rd]=s?(v>>>s)|(v<<(32-s)):v}else this.w32(ad,r[rd])}
+  return}
+ case 4:{if(op&0x1000){const rd=op>>>8&7,ad=r[13]+(op&255)*4;if(op&0x800)r[rd]=this.r32(ad);else this.w32(ad,r[rd])}
+  else{const rd=op&7,ad=r[op>>>3&7]+(op>>>6&31)*2;if(op&0x800)r[rd]=this.r16(ad);else this.w16(ad,r[rd])}
+  return}
+ case 5:{
+  if(!(op&0x1000)){r[op>>>8&7]=(op&0x800?r[13]:((r[15]+2)&~3))+(op&255)*4;return}
+  if((op&0xF00)===0){const i=(op&127)*4;r[13]+=op&0x80?-i:i;return}
+  if((op&0x600)===0x400){const list=op&255,Rb=op>>>8&1;let n=Rb;for(let i=0;i<8;i++)n+=list>>i&1;
+   if(op&0x800){let a=r[13];for(let i=0;i<8;i++)if(list>>i&1){r[i]=this.r32(a);a+=4}if(Rb){r[15]=this.r32(a)&~1;a+=4}r[13]=a}
+   else{let a=r[13]-4*n;r[13]=a;for(let i=0;i<8;i++)if(list>>i&1){this.w32(a,r[i]);a+=4}if(Rb)this.w32(a,r[14])}}
+  return}
+ case 6:{
+  if(!(op&0x1000)){const rn=op>>>8&7,list=op&255,L=op&0x800;let a=r[rn];
+   for(let i=0;i<8;i++)if(list>>i&1){if(L)r[i]=this.r32(a);else this.w32(a,r[i]);a+=4}
+   if(!(L&&list>>rn&1))r[rn]=a;return}
+  const c=op>>>8&15;if(c===15){this.swi(op&255);return}
+  if(this.cond(c))r[15]+=2+(op<<24>>24)*2;return}
+ case 7:{const h=op>>>11&3;
+  if(h===0)r[15]+=2+(op<<21>>21)*2;
+  else if(h===2)r[14]=r[15]+2+((op<<21>>21)<<12);
+  else if(h===3){const t=r[14]+((op&0x7FF)<<1);r[14]=r[15]|1;r[15]=t&~1}}}}
+/* ---------- BIOS simulada ---------- */
+swi(n){const r=this.r;switch(n){
+ case 2:case 3:this.halted=1;break;
+ case 4:case 5:{const m=n===5?1:r[1],d=n===5?1:r[0];if(d)this.w16(0x03007FF8,this.r16(0x03007FF8)&~m);this.wt=m&0xFFFF;this.io[0x104]=1;this.halted=1;break}
+ case 6:case 7:{const a=n===6?r[0]:r[1],b=n===6?r[1]:r[0];if(b){const q=(a/b)|0;r[0]=q;r[1]=a%b;r[3]=Math.abs(q)}break}
+ case 8:r[0]=Math.sqrt(r[0]>>>0)|0;break;
+ case 11:case 12:{let s=r[0],d=r[1],l=r[2],c=l&0x1FFFFF;const f=l>>>24&1,w=n===12||l>>>26&1;if(n===12)c=(c+7)&~7;
+  for(;c>0;c--){if(w)this.w32(d,this.r32(s));else this.w16(d,this.r16(s));if(!f)s+=w?4:2;d+=w?4:2}break}
+ case 17:case 18:{let s=r[0];const d=r[1],sz=this.r32(s)>>>8,o=[];s+=4;
+  while(o.length<sz){const fl=this.r8(s++);for(let i=7;i>=0&&o.length<sz;i--){
+   if(fl>>i&1){const b1=this.r8(s++),b2=this.r8(s++),len=(b1>>4)+3,dp=((b1&15)<<8|b2)+1;for(let k=0;k<len&&o.length<sz;k++)o.push(o[o.length-dp])}
+   else o.push(this.r8(s++))}}
+  for(let i=0;i<o.length;i+=2)this.w16(d+i,o[i]|(o[i+1]||0)<<8)}}}
+/* ---------- guardado ---------- */
+sr8(a){a&=0xFFFF;const f=this.fl;if(this.st==='s')return this.sram[a];if(this.st==='e')return 255;
+ if(f.id&&a<2)return this.st==='F'?(a?0x09:0xC2):(a?0x1B:0x32);return this.sram[f.bank*0x10000+a]}
+sw8(a,v){a&=0xFFFF;const f=this.fl,o=f.bank*0x10000;
+ if(this.st==='s'){this.sram[a]=v;this.dirty=1;return}
+ if(this.st==='e')return;
+ if(f.m===2){this.sram[o+a]&=v;f.m=0;this.dirty=1;return}
+ if(f.m===3){if(a===0&&this.st==='F')f.bank=v&1;f.m=0;return}
+ if(f.st===0){if(v===0xF0)f.id=0;else if(a===0x5555&&v===0xAA)f.st=1;return}
+ if(f.st===1){f.st=a===0x2AAA&&v===0x55?2:0;return}
+ f.st=0;
+ if(f.er&&v===0x30){const q=o+(a&0xF000);this.sram.fill(255,q,q+0x1000);f.er=0;this.dirty=1;return}
+ if(a!==0x5555)return;
+ if(v===0x90)f.id=1;else if(v===0xF0)f.id=0;else if(v===0x80)f.er=1;
+ else if(v===0x10&&f.er){this.sram.fill(255);f.er=0;this.dirty=1}else if(v===0xA0)f.m=2;else if(v===0xB0)f.m=3}
+er16(){const e=this.eb;
+ if(!this.eo.length&&(e.length===9||e.length===17)){let a=0;for(let i=2;i<e.length-1;i++)a=a<<1|e[i];
+  this.eo=[0,0,0,0];for(let i=0;i<8;i++)for(let b=7;b>=0;b--)this.eo.push(this.sram[(a*8+i)&0x1FFF]>>b&1);this.eb=[]}
+ return this.eo.length?this.eo.shift():1}
+ew16(v){const e=this.eb;e.push(v&1);const n=e.length;
+ if(n===73||n===81){let a=0;for(let i=2;i<n-65;i++)a=a<<1|e[i];
+  for(let i=0;i<8;i++){let b=0;for(let k=0;k<8;k++)b=b<<1|e[n-65+i*8+k];this.sram[(a*8+i)&0x1FFF]=b}
+  this.dirty=1;this.eb=[];this.eo=[]}
+ else if(n>81)this.eb=[v&1]}
+save(){if(!this.dirty)return;this.dirty=0;
+ try{let t='';for(let i=0;i<this.sram.length;i+=4096)t+=String.fromCharCode.apply(null,this.sram.subarray(i,i+4096));localStorage.setItem(this.key,btoa(t))}catch(e){}}
+/* ---------- sonido ---------- */
+fifo(k){const f=this.ff[k];if(f.length)this.fs[k]=f.shift();
+ if(f.length<=16){const d=k+1,c=this.io[0x58+d*6+5];
+  if(c&0x8000&&(c>>12&3)===3)for(let i=0;i<4;i++){const w=this.r32(this.ds[d]);f.push(w<<24>>24,w<<16>>24,w<<8>>24,w>>24);this.ds[d]+=4}}}
+trig(i){const io=this.io,c=this.ch[i],e=io[TE[i]];c.on=1;c.ph=0;
+ if(i===2)c.len=(256-(e&255))*1024;
+ else{c.len=(64-(e&63))*1024;c.vol=e>>12&15;c.ed=e>>11&1;c.es=(e>>8&7)*4096;c.ec=c.es}
+ if(i===0){c.fq=io[0x32]&2047;c.sc=0}
+ if(i===3)this.lfsr=0x7FFF}
+psg(i){const io=this.io,c=this.ch[i];if(!c.on||(i===2&&!(io[0x38]&0x80)))return 0;
+ const fr=io[FR[i]];
+ if(fr&0x4000&&--c.len<=0){c.on=0;return 0}
+ if(i!==2&&c.es&&--c.ec<=0){c.ec=c.es;if(c.ed){if(c.vol<15)c.vol++}else if(c.vol>0)c.vol--}
+ if(i===0){const sw=io[0x30],tm=sw>>4&7,sh=sw&7;
+  if(tm&&sh&&++c.sc>=tm*2048){c.sc=0;const dl=c.fq>>sh,nf=sw&8?c.fq-dl:c.fq+dl;if(nf>2047){c.on=0;return 0}c.fq=nf}}
+ if(i<2){c.ph+=.5/(2048-(i?fr&2047:c.fq));if(c.ph>=1)c.ph-=1;return c.ph<DU[io[i?0x34:0x31]>>6&3]?c.vol:-c.vol}
+ if(i===2){c.ph+=8/(2048-(fr&2047));if(c.ph>=32)c.ph-=32;
+  const p=c.ph|0,k=p>>1,by=io[0x48+(k>>1)]>>(k&1)*8&255,n=p&1?by&15:by>>4,vf=io[0x39]&0x8000?.75:WV[io[0x39]>>13&3];return(n-8)*2*vf}
+ const nr=io[0x3E],r=nr&7,sf=nr>>4&15;c.ph+=524288/(r||.5)/(2<<sf)/262144;
+ while(c.ph>=1){c.ph-=1;const x=(this.lfsr^this.lfsr>>1)&1;this.lfsr=this.lfsr>>1|x<<(nr&8?6:14)}
+ return this.lfsr&1?-c.vol:c.vol}
+mix(){const io=this.io;let l=0,r=0;
+ if(io[0x42]&0x80){const a=io[0x40],h=io[0x41],pv=PV[h&3];
+  for(let i=0;i<4;i++){const v=this.psg(i)*pv/32;if(a>>(8+i)&1)r+=v*((a&7)+1)/8;if(a>>(12+i)&1)l+=v*((a>>4&7)+1)/8}
+  for(let k=0;k<2;k++){const sm=this.fs[k]/128*(h>>(2+k)&1?1:.5);if(h>>(8+4*k)&1)r+=sm;if(h>>(9+4*k)&1)l+=sm}}
+ this.ml+=l;this.mr+=r;
+ if(++this.mc===8){const n=this.an,a=this.ml*.0625,b=this.mr*.0625;
+  if(n<4096){this.aL[n]=a>1?1:a<-1?-1:a;this.aR[n]=b>1?1:b<-1?-1:b;this.an=n+1}
+  this.ml=0;this.mr=0;this.mc=0}}
+/* ---------- vídeo ---------- */
+refl(){const io=this.io;for(let n=0;n<2;n++){const b=0x14+n*8;this.rx[n]=(io[b]|io[b+1]<<16)<<4>>4;this.ry[n]=(io[b+2]|io[b+3]<<16)<<4>>4}}
+pu(c,L){if(this.n===0){this.c1=c;this.l1=L}else{this.c2=c;this.l2=L}this.n++}
+alpha(a,b){const q=this.io[0x29],ea=Math.min(16,q&31),eb=Math.min(16,q>>8&31);
+ return Math.min(31,((a&31)*ea+(b&31)*eb)>>4)|Math.min(31,((a>>5&31)*ea+(b>>5&31)*eb)>>4)<<5|Math.min(31,((a>>10)*ea+(b>>10)*eb)>>4)<<10}
+fade(c,md){const y=Math.min(16,this.io[0x2A]&31);let r=c&31,g=c>>5&31,b=c>>10;
+ if(md===2){r+=(31-r)*y>>4;g+=(31-g)*y>>4;b+=(31-b)*y>>4}else{r-=r*y>>4;g-=g*y>>4;b-=b*y>>4}
+ return r|g<<5|b<<10}
+bgT(b,y){const io=this.io,cn=io[4+b],cb=(cn>>2&3)*0x4000,sb=(cn>>8&31)*0x800,c8=cn>>7&1,sz=cn>>14,hs=io[8+2*b]&511,
+ W=sz&1?512:256,H=sz&2?512:256,V=this.vram,P=this.p16,out=this.lyr[b],mo=io[0x26],mos=cn&0x40;
+ let yy=y;if(mos)yy-=y%((mo>>4&15)+1);
+ const py=(yy+(io[9+2*b]&511))&(H-1),ty=py>>3;let lt=-1,e=0,base=0;
+ for(let x=0;x<240;x++){const px=(x+hs)&(W-1),tx=px>>3;
+  if(tx!==lt){lt=tx;const blk=sz===1?tx>>5:sz===2?ty>>5:sz===3?(tx>>5)+(ty>>5)*2:0,ea=sb+blk*0x800+((ty&31)*32+(tx&31))*2;
+   e=V[ea]|V[ea+1]<<8;const iy=e&0x800?7-(py&7):py&7;base=cb+(e&0x3FF)*(c8?64:32)+iy*(c8?8:4)}
+  const ix=e&0x400?7-(px&7):px&7;let ci;
+  if(c8)ci=V[base+ix];else{const q=V[base+(ix>>1)];ci=ix&1?q>>4:q&15;if(ci)ci+=(e>>12)*16}
+  out[x]=ci?P[ci]|0x8000:0}
+ if(mos){const h=(mo&15)+1;if(h>1)for(let x=0;x<240;x++)out[x]=out[x-x%h]}}
+bgA(b,y){const io=this.io,cn=io[4+b],cb=(cn>>2&3)*0x4000,sb=(cn>>8&31)*0x800,S=128<<(cn>>14),M=S-1,V=this.vram,P=this.p16,
+ out=this.lyr[b],n=b-2,q=0x10+n*8,pa=io[q]<<16>>16,pc=io[q+2]<<16>>16,wr=cn&0x2000;
+ let X=this.rx[n],Y=this.ry[n];
+ for(let x=0;x<240;x++,X+=pa,Y+=pc){let px=X>>8,py=Y>>8;
+  if(wr){px&=M;py&=M}else if(px<0||py<0||px>=S||py>=S){out[x]=0;continue}
+  const t=V[sb+(py>>3)*(S>>3)+(px>>3)],ci=V[cb+t*64+(py&7)*8+(px&7)];out[x]=ci?P[ci]|0x8000:0}}
+bgB(m,y,d){const io=this.io,V=this.vram,P=this.p16,out=this.lyr[2],pa=io[0x10]<<16>>16,pc=io[0x12]<<16>>16,
+ base=m>3&&d&0x10?0xA000:0,W=m===5?160:240,H=m===5?128:160;let X=this.rx[0],Y=this.ry[0];
+ for(let x=0;x<240;x++,X+=pa,Y+=pc){const px=X>>8,py=Y>>8;
+  if(px<0||py<0||px>=W||py>=H){out[x]=0;continue}
+  if(m===4){const ci=V[base+py*240+px];out[x]=ci?P[ci]|0x8000:0}
+  else{const a=base+(py*W+px)*2;out[x]=(V[a]|V[a+1]<<8)|0x8000}}}
+sprLine(y,d){const o16=this.o16,V=this.vram,P=this.p16,ob=this.ob,opr=this.opr,osm=this.osm,ow=this.owin,mo=this.io[0x26],d1=d&0x40;
+ ob.fill(0);ow.fill(0);
+ for(let i=0;i<128;i++){const a0=o16[i*4],a1=o16[i*4+1],a2=o16[i*4+2],af=a0&0x100;
+  if(!af&&a0&0x200)continue;const sh=a0>>14;if(sh>2)continue;const mode=a0>>10&3;if(mode===3)continue;
+  const sz=a1>>14,w=SW[sh][sz],h=SH[sh][sz],dbl=af&&a0&0x200?1:0,bw=w<<dbl,bh=h<<dbl,mos=a0&0x1000;
+  let yy=y;if(mos)yy-=y%((mo>>12&15)+1);
+  const ry=(yy-(a0&255))&255;if(ry>=bh)continue;
+  let x0=a1&511;if(x0>=256)x0-=512;
+  const c8=a0>>13&1,tb=a2&0x3FF,pbk=(a2>>12)*16,pri=a2>>10&3,hm=(mo>>8&15)+1;
+  let pa=256,pb=0,pc=0,pd=256;
+  if(af){const g=(a1>>9&31)*16,o=this.o16;pa=o[g+3]<<16>>16;pb=o[g+7]<<16>>16;pc=o[g+11]<<16>>16;pd=o[g+15]<<16>>16}
+  for(let k=0;k<bw;k++){const x=x0+k;if(x<0||x>=240)continue;
+   if(mode!==2&&ob[x]&&opr[x]<=pri)continue;
+   let kk=k;if(mos&&hm>1){kk=x-x%hm-x0;if(kk<0)kk=0}
+   let px,py;
+   if(af){const dx=kk-(bw>>1),dy=ry-(bh>>1);px=((pa*dx+pb*dy)>>8)+(w>>1);py=((pc*dx+pd*dy)>>8)+(h>>1);if(px<0||py<0||px>=w||py>=h)continue}
+   else{px=a1&0x1000?w-1-kk:kk;py=a1&0x2000?h-1-ry:ry}
+   const tx=px>>3,ty=py>>3,t=d1?tb+(ty*(w>>3)+tx)*(c8?2:1):tb+ty*32+tx*(c8?2:1);let ci;
+   if(c8)ci=V[0x10000+t*32+(py&7)*8+(px&7)];
+   else{const q=V[0x10000+t*32+(py&7)*4+((px&7)>>1)];ci=px&1?q>>4:q&15;if(ci)ci+=pbk}
+   if(!ci)continue;
+   if(mode===2){ow[x]=1;continue}
+   ob[x]=P[256+ci]|0x8000;opr[x]=pri;osm[x]=mode===1?1:0}}}
+render(y){const io=this.io,d=io[0],o=y*240,fb=this.fb,lut=this.lut;
+ if(d&0x80)fb.fill(0xFFFFFFFF,o,o+240);
+ else{
+  const m=d&7,lyr=this.lyr,pr=this.pr,ord=this.ord,P=this.p16;let nb=0;
+  for(let b=0;b<4;b++){if(!(d>>(8+b)&1))continue;
+   if(m===0||(m===1&&b<2))this.bgT(b,y);
+   else if((m===1&&b===2)||(m===2&&b>1))this.bgA(b,y);
+   else if(b===2&&m>2&&m<6)this.bgB(m,y,d);
+   else continue;
+   pr[b]=io[4+b]&3;let j=nb++;while(j>0&&pr[ord[j-1]]>pr[b]){ord[j]=ord[j-1];j--}ord[j]=b}
+  const hasO=d&0x1000;if(hasO)this.sprLine(y,d);
+  const wn=d>>13&7,wm=this.wm;
+  if(wn){const hx=(v,p,lim)=>{const a=v>>8,b=Math.min(lim,v&255);return a<=b?p>=a&&p<b:p>=a||p<b};
+   const y0=wn&1&&hx(io[0x22],y,160),y1=wn&2&&hx(io[0x23],y,160),wi=io[0x24],wo=io[0x25],ow=wn&4&&hasO;
+   for(let x=0;x<240;x++){let v;
+    if(y0&&hx(io[0x20],x,240))v=wi&63;else if(y1&&hx(io[0x21],x,240))v=wi>>8&63;else if(ow&&this.owin[x])v=wo>>8&63;else v=wo&63;
+    wm[x]=v}}
+  const bc=io[0x28],md=bc>>6&3,ob=this.ob,opr=this.opr,osm=this.osm,bd=P[0]|0x8000;
+  for(let x=0;x<240;x++){const mk=wn?wm[x]:63;this.n=0;
+   let ov=hasO&&mk&16?ob[x]:0;const po=ov?opr[x]:9;
+   for(let j=0;j<nb&&this.n<2;j++){const b=ord[j];
+    if(ov&&po<=pr[b]){this.pu(ov,4);ov=0;if(this.n>=2)break}
+    if(mk>>b&1){const c=lyr[b][x];if(c)this.pu(c,b)}}
+   if(ov&&this.n<2)this.pu(ov,4);
+   if(this.n<2)this.pu(bd,5);
+   let c=this.c1&0x7FFF;
+   if(mk&32){const l1=this.l1,l2=this.l2;
+    if(this.n===2&&((l1===4&&osm[x]&&bc>>(8+l2)&1)||(md===1&&bc>>l1&1&&bc>>(8+l2)&1)))c=this.alpha(c,this.c2&0x7FFF);
+    else if(md>1&&bc>>l1&1)c=this.fade(c,md)}
+   fb[o+x]=lut[c]}}
+ for(let n=0;n<2;n++){const q=0x10+n*8;this.rx[n]+=io[q+1]<<16>>16;this.ry[n]+=io[q+3]<<16>>16}}
+}
+/* ---------- interfaz ---------- */
+const $=id=>document.getElementById(id),ctx=$('cv').getContext('2d'),img=ctx.createImageData(240,160),fb=new Uint32Array(img.data.buffer);
+let keys=0,g=null,raf=0,nf=0,nx=120,last=0,ac=null,node=null,ring=null,prod=0,off=0;
+const KEYS={ArrowUp:6,ArrowDown:7,ArrowLeft:5,ArrowRight:4,x:0,z:1,a:9,s:8,Enter:3,Backspace:2};
+addEventListener('keydown',e=>{if(e.key in KEYS){keys|=1<<KEYS[e.key];e.preventDefault()}});
+addEventListener('keyup',e=>{if(e.key in KEYS){keys&=~(1<<KEYS[e.key]);e.preventDefault()}});
+async function audio(){
+ if(ac){ac.resume();return}
+ try{ac=new AudioContext({sampleRate:32768,latencyHint:'interactive'})}catch(e){ac=new AudioContext()}
+ const st=32768/ac.sampleRate;
+ try{
+  const src=Ring.toString()+`;registerProcessor('gba',class extends AudioWorkletProcessor{constructor(){super();this.g=new Ring();this.s=${st};this.port.onmessage=e=>this.g.push(e.data)}process(i,o){this.g.pull(o[0][0],o[0][1],this.s);return true}})`;
+  await ac.audioWorklet.addModule(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+  node=new AudioWorkletNode(ac,'gba',{outputChannelCount:[2]});node.connect(ac.destination)
+ }catch(e){
+  ring=new Ring();const sp=ac.createScriptProcessor(2048,0,2);
+  sp.onaudioprocess=ev=>ring.pull(ev.outputBuffer.getChannelData(0),ev.outputBuffer.getChannelData(1),st);sp.connect(ac.destination)}
+ ac.resume()}
+function flush(){const n=g.an;g.an=0;if(!n)return;prod+=n;
+ const a=new Float32Array(2*n);a.set(g.aL.subarray(0,n));a.set(g.aR.subarray(0,n),n);
+ if(node)node.port.postMessage(a,[a.buffer]);else if(ring)ring.push(a)}
+function loop(t){raf=requestAnimationFrame(loop);
+ try{let n=0;
+  if(ac&&ac.state==='running'&&(node||ring)){
+   let lead=prod-(ac.currentTime*32768-off);
+   if(lead<-16384||lead>16384){off=ac.currentTime*32768-prod+3000;lead=3000}
+   n=lead>=3400?0:Math.min(3,Math.ceil((3200-lead)/546))}
+  else if(t-last>=15)n=1;
+  if(!n)return;last=t;
+  for(let i=0;i<n;i++){g.io[0x98]=0x3FF&~keys;g.frame=0;while(!g.frame)g.step();flush();nf++}
+  ctx.putImageData(img,0,0);if(nf>=nx){nx=nf+120;g.save()}
+ }catch(e){cancelAnimationFrame(raf);$('msg').textContent='Error del emulador: '+e.message}}
+function btn(box,txt,bit,area){const b=document.createElement('button');b.className='k';b.textContent=txt;if(area)b.style.gridArea=area;
+ b.onpointerdown=e=>{e.preventDefault();keys|=1<<bit};
+ for(const t of['pointerup','pointercancel','pointerleave'])b['on'+t]=()=>{keys&=~(1<<bit)};
+ b.oncontextmenu=e=>e.preventDefault();box.append(b)}
+btn($('dp'),'▲',6,'1/2');btn($('dp'),'◀',5,'2/1');btn($('dp'),'▶',4,'2/3');btn($('dp'),'▼',7,'3/2');
+btn($('mid'),'L',9);btn($('mid'),'R',8);btn($('mid'),'Select',2);btn($('mid'),'Start',3);
+btn($('ab'),'B',1);btn($('ab'),'A',0);
+$('f').addEventListener('click',()=>{audio()});
+for(const t of['pointerdown','keydown'])addEventListener(t,()=>{if(ac&&ac.state!=='running')ac.resume()});
+addEventListener('pagehide',()=>{if(g)g.save()});
+$('f').onchange=async()=>{const f=$('f').files[0];if(!f)return;
+ if(!/\.gba$/i.test(f.name)){$('msg').textContent='Ese archivo no es un .gba.';return}
+ cancelAnimationFrame(raf);if(g)g.save();await audio();
+ g=new GBA(new Uint8Array(await f.arrayBuffer()),fb);$('msg').textContent=f.name.replace(/\.gba$/i,'');
+ prod=0;nf=0;nx=120;off=ac?ac.currentTime*32768:0;raf=requestAnimationFrame(loop)};
+</script></body></html>
